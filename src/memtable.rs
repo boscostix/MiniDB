@@ -27,7 +27,7 @@ impl MemTable {
             self.bytes += entry.payload_len();
             *existing = entry;
         } else {
-            self.bytes += key.as_ref().len() + entry.payload_len() + size_of::<(Vec<u8>, Entry)>();
+            self.bytes += Self::entry_storage_bytes(key.as_ref().len(), entry.payload_len());
             self.entries.insert(key.into(), entry);
         }
     }
@@ -48,6 +48,10 @@ impl MemTable {
 
     pub(crate) fn approximate_bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub(crate) fn entry_storage_bytes(key_len: usize, payload_len: usize) -> usize {
+        key_len + payload_len + size_of::<(Vec<u8>, Entry)>()
     }
 }
 

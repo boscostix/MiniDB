@@ -5,7 +5,6 @@ use std::{
     path::Path,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        mpsc,
     },
     thread::{self, JoinHandle},
 };
@@ -18,21 +17,24 @@ use crate::{
     memtable::{Entry, MemTable},
     sstable::Sstable,
     storage::{remove_file_if_exists, staging_path, sync_directory},
-    wal::{Wal, WalStage},
+    wal::Wal,
 };
+
+mod writer;
+
+#[cfg(test)]
+use crate::wal::WalStage;
 
 const DEFAULT_FLUSH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 
 /// An exclusively opened database with durable writes and indexed disk tables.
 /// Share a handle with `Arc<MiniDB>` for concurrent point reads and writes.
-/// Mutations are serialized and become visible after WAL synchronization.
+/// Mutations can share a WAL synchronization and become visible only after it.
 pub struct MiniDB {
     options: Options,
-    flush_threshold_bytes: usize,
     shared: Arc<Shared>,
     cache: BlockCache,
-    writers: Mutex<()>,
-    flush_requests: Option<mpsc::Sender<FlushRequest>>,
+    writers: Arc<writer::WriterQueue>,
     flush_worker: Option<JoinHandle<()>>,
     compaction_worker: Option<JoinHandle<()>>,
     // Keep the lock until after the workers and WAL handle close.
@@ -61,8 +63,6 @@ struct Shared {
     view: RwLock<ReadView>,
     changed: Condvar,
 }
-
-type FlushRequest = mpsc::Sender<Result<()>>;
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -158,26 +158,27 @@ impl MiniDB {
             .map_err(|error| Error::io("resolve database directory", error))?;
         let lock = lock_directory(&path)?;
         let shared = Arc::new(Shared::open(&path)?);
-        let (flush_requests, requests) = mpsc::channel::<FlushRequest>();
+        let writers = Arc::new(writer::WriterQueue::default());
         let worker_directory = path.clone();
         let worker_state = Arc::clone(&shared);
+        let worker_queue = Arc::clone(&writers);
         let flush_worker = thread::Builder::new()
             .name("minidb-flush".into())
             .spawn(move || {
-                for respond in requests {
-                    let result =
-                        worker_state.flush_with(&worker_directory, &flush_hook, Manifest::publish);
-                    let _ = respond.send(result);
-                }
+                writer::run(
+                    &worker_queue,
+                    &worker_state,
+                    &worker_directory,
+                    flush_hook,
+                    flush_threshold_bytes,
+                );
             })
             .map_err(|error| Error::io("start flush worker", error))?;
         let mut db = Self {
             options,
-            flush_threshold_bytes,
             shared,
             cache: BlockCache::new(DEFAULT_CAPACITY),
-            writers: Mutex::new(()),
-            flush_requests: Some(flush_requests),
+            writers,
             flush_worker: Some(flush_worker),
             compaction_worker: None,
             _lock: lock,
@@ -249,10 +250,10 @@ impl MiniDB {
     }
 
     /// Persists the active MemTable as an immutable table and rotates its WAL.
-    /// Waits for the flush worker. Flushing an empty, writable MemTable has no effect.
+    /// Processes previously queued mutations first and waits for the flush worker.
+    /// Flushing an empty, writable MemTable has no effect.
     pub fn flush(&self) -> Result<()> {
-        let _writer = self.lock_writer()?;
-        self.request_flush()
+        self.writers.flush()
     }
 
     /// Returns the first background compaction error recorded on this handle.
@@ -280,10 +281,10 @@ impl MiniDB {
         }
         self.shared.lock().shutdown = true;
         self.shared.changed.notify_all();
-        self.flush_requests.take();
+        self.writers.close();
         let flush_panicked = flush_worker.is_some_and(|worker| worker.join().is_err());
         let compaction_panicked = compaction_worker.is_some_and(|worker| worker.join().is_err());
-        if flush_panicked {
+        if flush_panicked || self.shared.lock().flush_worker_failed {
             return Err(Error::FlushWorkerPanicked);
         }
         if compaction_panicked {
@@ -292,72 +293,23 @@ impl MiniDB {
         self.compaction_error().map_or(Ok(()), Err)
     }
 
-    fn lock_writer(&self) -> Result<MutexGuard<'_, ()>> {
-        self.writers.lock().map_err(|_| Error::FlushRequiresReopen)
-    }
-
-    // The initiating caller holds the writer gate until it receives this result.
-    // The worker never takes that gate and receives at most one pending request.
-    fn request_flush(&self) -> Result<()> {
-        let (respond, result) = mpsc::channel();
-        let requests = self
-            .flush_requests
-            .as_ref()
-            .expect("open flush request channel");
-        if requests.send(respond).is_ok()
-            && let Ok(result) = result.recv()
-        {
-            return result;
-        }
-
-        self.shared.lock().flush_worker_failed = true;
-        Err(Error::FlushWorkerPanicked)
-    }
-
     fn mutate(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
-        self.mutate_with(key, value, |_| Ok(()))
+        self.writers.mutate(
+            key,
+            value,
+            #[cfg(test)]
+            None,
+        )
     }
 
+    #[cfg(test)]
     fn mutate_with(
         &self,
         key: &[u8],
         value: Option<&[u8]>,
-        wal_hook: impl FnMut(WalStage) -> io::Result<()>,
+        wal_hook: impl FnMut(WalStage) -> io::Result<()> + Send + 'static,
     ) -> Result<()> {
-        let _writer = self.lock_writer()?;
-        let mut state = self.shared.lock();
-        state.ensure_writable()?;
-        if self.should_flush() {
-            drop(state);
-            self.request_flush()?;
-            state = self.shared.lock();
-            state.ensure_writable()?;
-        }
-
-        let entry = match value {
-            Some(value) => Entry::Value(value.to_vec()),
-            None => Entry::Tombstone,
-        };
-        state.wal.append_with(key, value, wal_hook)?;
-        {
-            let mut view = self.shared.write_view();
-            Arc::get_mut(&mut view.memtable)
-                .expect("writers are serialized with flush")
-                .insert(key, entry);
-        }
-        drop(state);
-        if self.should_flush() {
-            self.request_flush()
-                .map_err(|cause| Error::AutoFlushFailed {
-                    cause: Box::new(cause),
-                })?;
-        }
-        Ok(())
-    }
-
-    fn should_flush(&self) -> bool {
-        let view = self.shared.read_view();
-        !view.memtable.is_empty() && view.memtable.approximate_bytes() >= self.flush_threshold_bytes
+        self.writers.mutate(key, value, Some(Box::new(wal_hook)))
     }
 
     fn validate_key(&self, key: &[u8]) -> Result<()> {

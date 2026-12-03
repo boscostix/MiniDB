@@ -34,6 +34,11 @@ pub(crate) struct Wal {
     write_failed: bool,
 }
 
+pub(crate) struct WalGroup<'a> {
+    wal: &'a mut Wal,
+    append_failed: bool,
+}
+
 impl Wal {
     pub(crate) const MAX_FIELD_LEN: usize = u32::MAX as usize;
 
@@ -108,32 +113,36 @@ impl Wal {
         Ok(())
     }
 
-    pub(crate) fn append_with(
-        &mut self,
-        key: &[u8],
-        value: Option<&[u8]>,
-        hook: impl FnMut(WalStage) -> io::Result<()>,
-    ) -> Result<()> {
-        self.append_and_sync(key, value, hook, File::sync_all)
-    }
-
-    fn append_and_sync(
-        &mut self,
-        key: &[u8],
-        value: Option<&[u8]>,
-        mut hook: impl FnMut(WalStage) -> io::Result<()>,
-        sync: impl FnOnce(&File) -> io::Result<()>,
-    ) -> Result<()> {
+    pub(crate) fn begin_group(&mut self) -> Result<WalGroup<'_>> {
         self.ensure_writable()?;
+        // Until every append and the shared sync succeed, the tail is uncertain.
+        self.write_failed = true;
+        Ok(WalGroup {
+            wal: self,
+            append_failed: false,
+        })
+    }
+}
+
+impl WalGroup<'_> {
+    pub(crate) fn append(
+        &mut self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        header_written: impl FnOnce(WalStage) -> io::Result<()>,
+    ) -> Result<()> {
+        self.ensure_append_succeeded()?;
+        // Keep the group unusable if encoding or writing this record fails or unwinds.
+        self.append_failed = true;
         let kind = if value.is_some() { PUT } else { DELETE };
         let value = value.unwrap_or_default();
         let key_len = u32::try_from(key.len()).map_err(|_| Error::KeyTooLarge {
             len: key.len(),
-            max: Self::MAX_FIELD_LEN,
+            max: Wal::MAX_FIELD_LEN,
         })?;
         let value_len = u32::try_from(value.len()).map_err(|_| Error::ValueTooLarge {
             len: value.len(),
-            max: Self::MAX_FIELD_LEN,
+            max: Wal::MAX_FIELD_LEN,
         })?;
 
         let mut header = [0; RECORD_HEADER_LEN];
@@ -143,25 +152,40 @@ impl Wal {
         let header_crc = crc32fast::hash(&header[..RECORD_FIELDS_LEN]);
         header[RECORD_FIELDS_LEN..].copy_from_slice(&header_crc.to_le_bytes());
 
-        // Until append and sync both succeed, the on-disk tail is uncertain.
-        self.write_failed = true;
-        let result = self
-            .file
-            .write_all(&header)
-            .and_then(|()| hook(WalStage::HeaderWritten))
-            .and_then(|()| self.file.write_all(key))
-            .and_then(|()| self.file.write_all(value))
-            .and_then(|()| self.file.write_all(&payload_crc(key, value)))
-            .map_err(|error| Error::io("append WAL record", error))
-            .and_then(|()| {
-                hook(WalStage::BeforeSync)
-                    .and_then(|()| sync(&self.file))
-                    .and_then(|()| hook(WalStage::AfterSync))
-                    .map_err(|error| Error::io("synchronize WAL record", error))
-            });
+        let file = &mut self.wal.file;
+        file.write_all(&header)
+            .and_then(|()| header_written(WalStage::HeaderWritten))
+            .and_then(|()| file.write_all(key))
+            .and_then(|()| file.write_all(value))
+            .and_then(|()| file.write_all(&payload_crc(key, value)))
+            .map_err(|error| Error::io("append WAL record", error))?;
+        self.append_failed = false;
+        Ok(())
+    }
 
-        self.write_failed = result.is_err();
-        result
+    pub(crate) fn sync(self, hook: impl FnMut(WalStage) -> io::Result<()>) -> Result<()> {
+        self.sync_with(hook, File::sync_all)
+    }
+
+    fn sync_with(
+        self,
+        mut hook: impl FnMut(WalStage) -> io::Result<()>,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<()> {
+        self.ensure_append_succeeded()?;
+        hook(WalStage::BeforeSync)
+            .and_then(|()| sync(&self.wal.file))
+            .and_then(|()| hook(WalStage::AfterSync))
+            .map_err(|error| Error::io("synchronize WAL record", error))?;
+        self.wal.write_failed = false;
+        Ok(())
+    }
+
+    fn ensure_append_succeeded(&self) -> Result<()> {
+        if self.append_failed {
+            return Err(Error::WalWriteFailed);
+        }
+        Ok(())
     }
 }
 
@@ -285,15 +309,46 @@ mod tests {
         wal.file = File::open(directory.path().join(WAL_NAME)).unwrap();
 
         assert!(matches!(
-            wal.append_with(b"key", Some(b"value"), |_| Ok(())),
+            wal.begin_group()
+                .unwrap()
+                .append(b"key", Some(b"value"), |_| Ok(())),
+            Err(Error::Io {
+                operation: "append WAL record",
+                ..
+            })
+        ));
+        assert!(matches!(wal.begin_group(), Err(Error::WalWriteFailed)));
+    }
+
+    #[test]
+    fn partial_append_prevents_further_appends_and_sync_in_the_same_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut wal = Wal::open_legacy(directory.path(), &mut MemTable::default()).unwrap();
+        let mut group = wal.begin_group().unwrap();
+        assert!(matches!(
+            group.append(b"key", Some(b"value"), |stage| {
+                assert_eq!(stage, WalStage::HeaderWritten);
+                Err(io::Error::other("simulated failure after header"))
+            }),
             Err(Error::Io {
                 operation: "append WAL record",
                 ..
             })
         ));
         assert_eq!(
-            wal.append_with(b"key", None, |_| Ok(())),
+            group.append(b"next", None, |_| panic!(
+                "must not append after a partial record"
+            )),
             Err(Error::WalWriteFailed)
+        );
+        assert_eq!(
+            group.sync(|_| panic!("must not sync after a partial record")),
+            Err(Error::WalWriteFailed)
+        );
+        assert!(matches!(wal.begin_group(), Err(Error::WalWriteFailed)));
+        assert_eq!(
+            wal.file.metadata().unwrap().len(),
+            (FILE_HEADER_LEN + RECORD_HEADER_LEN) as u64
         );
     }
 
@@ -302,21 +357,18 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut wal = Wal::open_legacy(directory.path(), &mut MemTable::default()).unwrap();
 
+        let mut group = wal.begin_group().unwrap();
+        group.append(b"key", Some(b"value"), |_| Ok(())).unwrap();
         assert!(matches!(
-            wal.append_and_sync(
-                b"key",
-                Some(b"value"),
+            group.sync_with(
                 |_| Ok(()),
-                |_| { Err(io::Error::other("simulated synchronization failure")) }
+                |_| Err(io::Error::other("simulated sync failure"))
             ),
             Err(Error::Io {
                 operation: "synchronize WAL record",
                 ..
             })
         ));
-        assert_eq!(
-            wal.append_with(b"key", None, |_| Ok(())),
-            Err(Error::WalWriteFailed)
-        );
+        assert!(matches!(wal.begin_group(), Err(Error::WalWriteFailed)));
     }
 }

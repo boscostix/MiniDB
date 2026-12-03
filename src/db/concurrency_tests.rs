@@ -1,6 +1,10 @@
 use std::{
-    sync::{Barrier, mpsc},
-    time::Duration,
+    sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use super::*;
@@ -65,7 +69,7 @@ fn readers_see_only_wal_synced_publications_and_same_key_writers_serialize() {
     let first = {
         let db = Arc::clone(&db);
         thread::spawn(move || {
-            db.mutate_with(b"key", Some(b"replacement"), |stage| {
+            db.mutate_with(b"key", Some(b"replacement"), move |stage| {
                 if stage == WalStage::AfterSync {
                     at_first_sync.send(()).unwrap();
                     pause_first.recv_timeout(WAIT).unwrap();
@@ -77,20 +81,14 @@ fn readers_see_only_wal_synced_publications_and_same_key_writers_serialize() {
     };
 
     first_sync.recv_timeout(WAIT).unwrap();
-    assert!(matches!(
-        db.writers.try_lock(),
-        Err(std::sync::TryLockError::WouldBlock)
-    ));
     assert_eq!(db.get(b"key").unwrap(), Some(b"original".to_vec()));
 
-    let (starting_second, second_started) = mpsc::channel();
     let (at_second_sync, second_sync) = mpsc::channel();
     let (resume_second, pause_second) = mpsc::channel();
     let second = {
         let db = Arc::clone(&db);
         thread::spawn(move || {
-            starting_second.send(()).unwrap();
-            db.mutate_with(b"key", None, |stage| {
+            db.mutate_with(b"key", None, move |stage| {
                 if stage == WalStage::BeforeSync {
                     at_second_sync.send(()).unwrap();
                     pause_second.recv_timeout(WAIT).unwrap();
@@ -100,7 +98,7 @@ fn readers_see_only_wal_synced_publications_and_same_key_writers_serialize() {
             .unwrap();
         })
     };
-    second_started.recv_timeout(WAIT).unwrap();
+    db.wait_for_pending_writes(1);
     resume_first.send(()).unwrap();
     first.join().unwrap();
     second_sync.recv_timeout(WAIT).unwrap();
@@ -113,6 +111,258 @@ fn readers_see_only_wal_synced_publications_and_same_key_writers_serialize() {
         MiniDB::open(directory.path()).unwrap().get(b"key").unwrap(),
         None
     );
+}
+
+impl MiniDB {
+    pub(super) fn wait_for_pending_writes(&self, count: usize) {
+        let deadline = Instant::now() + WAIT;
+        while self.writers.pending_len() < count {
+            assert!(
+                Instant::now() < deadline,
+                "expected {count} pending requests"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+pub(super) fn pause_wal_writer(db: &Arc<MiniDB>) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    let (reached, checkpoint) = mpsc::channel();
+    let (resume, pause) = mpsc::channel();
+    let db = Arc::clone(db);
+    let writer = thread::spawn(move || {
+        db.mutate_with(b"blocker", Some(b"ready"), move |stage| {
+            if stage == WalStage::BeforeSync {
+                reached.send(()).unwrap();
+                pause.recv_timeout(WAIT).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    });
+    checkpoint.recv_timeout(WAIT).unwrap();
+    (resume, writer)
+}
+
+#[test]
+fn queued_mutations_share_a_sync_and_flush_delimits_groups() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Arc::new(MiniDB::open(directory.path()).unwrap());
+    db.put(b"key", b"original").unwrap();
+    let (resume, blocker) = pause_wal_writer(&db);
+    let (events, stages) = mpsc::channel();
+    let (resume_group, pause_group) = mpsc::channel();
+    let replacement = {
+        let db = Arc::clone(&db);
+        let events = events.clone();
+        thread::spawn(move || {
+            db.mutate_with(b"key", Some(b"updated"), move |stage| {
+                events.send(("replace", stage)).unwrap();
+                if stage != WalStage::HeaderWritten {
+                    pause_group.recv_timeout(WAIT).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    db.wait_for_pending_writes(1);
+    let deletion = {
+        let db = Arc::clone(&db);
+        let events = events.clone();
+        thread::spawn(move || {
+            db.mutate_with(b"key", None, move |stage| {
+                events.send(("delete", stage)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    db.wait_for_pending_writes(2);
+    let barrier = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || db.flush().unwrap())
+    };
+    db.wait_for_pending_writes(3);
+    let (resume_suffix, pause_suffix) = mpsc::channel();
+    let suffix = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            db.mutate_with(b"key", Some(b"after flush"), move |stage| {
+                events.send(("suffix", stage)).unwrap();
+                if stage == WalStage::BeforeSync {
+                    pause_suffix.recv_timeout(WAIT).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    db.wait_for_pending_writes(4);
+    resume.send(()).unwrap();
+    blocker.join().unwrap();
+
+    for expected in [
+        ("replace", WalStage::HeaderWritten),
+        ("delete", WalStage::HeaderWritten),
+        ("replace", WalStage::BeforeSync),
+    ] {
+        assert_eq!(stages.recv_timeout(WAIT).unwrap(), expected);
+    }
+    assert_eq!(db.get(b"key").unwrap(), Some(b"original".to_vec()));
+    assert!(!replacement.is_finished());
+    assert!(!deletion.is_finished());
+    assert!(!barrier.is_finished());
+    resume_group.send(()).unwrap();
+    for expected in [
+        ("delete", WalStage::BeforeSync),
+        ("replace", WalStage::AfterSync),
+    ] {
+        assert_eq!(stages.recv_timeout(WAIT).unwrap(), expected);
+    }
+    assert_eq!(db.get(b"key").unwrap(), Some(b"original".to_vec()));
+    resume_group.send(()).unwrap();
+    for expected in [
+        ("delete", WalStage::AfterSync),
+        ("suffix", WalStage::HeaderWritten),
+        ("suffix", WalStage::BeforeSync),
+    ] {
+        assert_eq!(stages.recv_timeout(WAIT).unwrap(), expected);
+    }
+    replacement.join().unwrap();
+    deletion.join().unwrap();
+    barrier.join().unwrap();
+    assert!(db.shared.read_view().memtable.is_empty());
+    assert_eq!(
+        Manifest::load(directory.path())
+            .unwrap()
+            .unwrap()
+            .generation,
+        1
+    );
+    assert_eq!(db.get(b"key").unwrap(), None);
+    resume_suffix.send(()).unwrap();
+    suffix.join().unwrap();
+    assert_eq!(db.get(b"key").unwrap(), Some(b"after flush".to_vec()));
+}
+
+#[test]
+fn a_failed_group_publishes_nothing_and_requires_reopen() {
+    for (failure_stage, operation) in [
+        (WalStage::HeaderWritten, "append WAL record"),
+        (WalStage::BeforeSync, "synchronize WAL record"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Arc::new(MiniDB::open(directory.path()).unwrap());
+        db.put(b"key", b"original").unwrap();
+        let (resume, blocker) = pause_wal_writer(&db);
+        let first = {
+            let db = Arc::clone(&db);
+            thread::spawn(move || db.put(b"key", b"unacknowledged"))
+        };
+        db.wait_for_pending_writes(1);
+        let second = {
+            let db = Arc::clone(&db);
+            thread::spawn(move || {
+                db.mutate_with(b"second", Some(b"also unacknowledged"), move |stage| {
+                    if stage == failure_stage {
+                        return Err(io::Error::other("injected WAL failure"));
+                    }
+                    Ok(())
+                })
+            })
+        };
+        db.wait_for_pending_writes(2);
+        resume.send(()).unwrap();
+        blocker.join().unwrap();
+        let expected = Err(Error::io(
+            operation,
+            io::Error::other("injected WAL failure"),
+        ));
+        assert_eq!(first.join().unwrap(), expected);
+        assert_eq!(second.join().unwrap(), expected);
+        assert_eq!(db.get(b"key").unwrap(), Some(b"original".to_vec()));
+        assert_eq!(db.get(b"second").unwrap(), None);
+        assert_eq!(
+            db.put(b"blocked", b"not stored"),
+            Err(Error::WalWriteFailed)
+        );
+        assert_eq!(db.flush(), Err(Error::WalWriteFailed));
+        Arc::into_inner(db).unwrap().close().unwrap();
+
+        let reopened = MiniDB::open(directory.path()).unwrap();
+        assert_eq!(reopened.get(b"blocker").unwrap(), Some(b"ready".to_vec()));
+        assert_eq!(reopened.get(b"blocked").unwrap(), None);
+        reopened.put(b"allowed", b"again").unwrap();
+    }
+}
+
+#[test]
+fn automatic_flush_failure_belongs_to_the_exact_crossing_mutation() {
+    let directory = tempfile::tempdir().unwrap();
+    let fail_once = AtomicBool::new(true);
+    let db = Arc::new(
+        MiniDB::open_with_hooks(
+            directory.path(),
+            Options::default(),
+            MemTable::entry_storage_bytes(b"key".len(), 100)
+                + MemTable::entry_storage_bytes(b"blocker".len(), b"ready".len())
+                + 1,
+            move |stage| {
+                if stage == FlushStage::ConstructingTable
+                    && fail_once.swap(false, Ordering::Relaxed)
+                {
+                    return Err(Error::io(
+                        "construct table",
+                        io::Error::other("injected flush failure"),
+                    ));
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap(),
+    );
+    db.put(b"key", &[1; 100]).unwrap();
+    let (resume, blocker) = pause_wal_writer(&db);
+    let deletion = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || db.delete(b"key"))
+    };
+    db.wait_for_pending_writes(1);
+    let crossing = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || db.put(b"crossing", &[2; 130]))
+    };
+    db.wait_for_pending_writes(2);
+    let suffix = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || db.put(b"suffix", b"written after retry"))
+    };
+    db.wait_for_pending_writes(3);
+    resume.send(()).unwrap();
+    blocker.join().unwrap();
+    assert_eq!(deletion.join().unwrap(), Ok(()));
+    assert_eq!(
+        crossing.join().unwrap(),
+        Err(Error::AutoFlushFailed {
+            cause: Box::new(Error::io(
+                "construct table",
+                io::Error::other("injected flush failure")
+            )),
+        })
+    );
+    assert_eq!(suffix.join().unwrap(), Ok(()));
+    assert_eq!(db.get(b"key").unwrap(), None);
+    assert_eq!(db.get(b"crossing").unwrap(), Some(vec![2; 130]));
+    assert_eq!(
+        db.get(b"suffix").unwrap(),
+        Some(b"written after retry".to_vec())
+    );
+    let view = db.shared.read_view();
+    assert!(view.memtable.get(b"suffix").is_some());
+    assert!(view.memtable.get(b"crossing").is_none());
+    assert_eq!(view.tables.len(), 1);
 }
 
 #[test]

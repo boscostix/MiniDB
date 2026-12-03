@@ -2,7 +2,10 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -13,6 +16,8 @@ const WAIT: Duration = Duration::from_secs(15);
 const CRASH_DIRECTORY: &str = "MINIDB_RELIABILITY_DIRECTORY";
 const CRASH_SEED: &str = "MINIDB_RELIABILITY_SEED";
 const CRASH_STAGE: &str = "MINIDB_RELIABILITY_STAGE";
+const GROUP_CRASH_DIRECTORY: &str = "MINIDB_GROUP_CRASH_DIRECTORY";
+const GROUP_CRASH_STAGE: &str = "MINIDB_GROUP_CRASH_STAGE";
 const ACK_PREFIX: &str = "minidb-reliability-ack ";
 const AT_CHECKPOINT: &str = "minidb-reliability-paused";
 const CHECKPOINT_KEY: &[u8] = b"\0checkpoint\xff";
@@ -305,7 +310,7 @@ fn crash_workload_child() {
     match checkpoint {
         Checkpoint::Wal(_) => {
             let (key, value) = interrupted.as_mutation();
-            db.mutate_with(key, value, |stage| {
+            db.mutate_with(key, value, move |stage| {
                 if checkpoint == Checkpoint::Wal(stage) {
                     pause_for_kill();
                 }
@@ -334,4 +339,121 @@ fn pause_for_kill() -> ! {
     loop {
         thread::park();
     }
+}
+
+#[test]
+fn process_kills_recover_group_writes_at_wal_and_rotation_boundaries() {
+    for stage in ["partial", "before-sync", "after-sync", "after-rename"] {
+        let directory = tempfile::tempdir().unwrap();
+        let db = MiniDB::open(directory.path()).unwrap();
+        db.put(b"old", b"acknowledged").unwrap();
+        db.close().unwrap();
+        let mut child = CrashChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "db::reliability_tests::group_crash_child",
+                    "--nocapture",
+                ])
+                .env(GROUP_CRASH_DIRECTORY, directory.path())
+                .env(GROUP_CRASH_STAGE, stage)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        let (events, receive) = mpsc::channel();
+        let relay = thread::spawn(move || {
+            for line in BufReader::new(stdout)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                if line == AT_CHECKPOINT {
+                    let _ = events.send(());
+                    return;
+                }
+            }
+        });
+        receive
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|error| panic!("{stage}: {error}"));
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+        relay.join().unwrap();
+
+        let db = MiniDB::open(directory.path()).unwrap();
+        assert_eq!(
+            db.get(b"blocker").unwrap(),
+            Some(b"ready".to_vec()),
+            "{stage}"
+        );
+        let new = db.get(b"new").unwrap();
+        let old = db.get(b"old").unwrap();
+        match stage {
+            "partial" => assert_eq!(old, Some(b"acknowledged".to_vec())),
+            "before-sync" if old.is_none() => assert_eq!(new, Some(b"first in group".to_vec())),
+            "before-sync" => assert_eq!(old, Some(b"acknowledged".to_vec())),
+            _ => {
+                assert_eq!(new, Some(b"first in group".to_vec()));
+                assert_eq!(old, None);
+            }
+        }
+        db.put(b"after", b"can keep writing").unwrap();
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn group_crash_child() {
+    let Some(directory) = std::env::var_os(GROUP_CRASH_DIRECTORY) else {
+        return;
+    };
+    let stage = std::env::var(GROUP_CRASH_STAGE).unwrap();
+    let (wal_checkpoint, rotate) = match stage.as_str() {
+        "partial" => (Some(WalStage::HeaderWritten), false),
+        "before-sync" => (Some(WalStage::BeforeSync), false),
+        "after-sync" => (Some(WalStage::AfterSync), false),
+        "after-rename" => (None, true),
+        _ => panic!("unknown group checkpoint {stage}"),
+    };
+    let db = Arc::new(
+        MiniDB::open_with_hooks(
+            directory,
+            Options::default(),
+            usize::MAX,
+            move |stage| {
+                if rotate && stage == FlushStage::AfterManifestRename {
+                    pause_for_kill();
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap(),
+    );
+    let (resume, blocker) = super::concurrency_tests::pause_wal_writer(&db);
+    let first = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || db.put(b"new", b"first in group").unwrap())
+    };
+    db.wait_for_pending_writes(1);
+    let second = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            db.mutate_with(b"old", None, move |stage| {
+                if wal_checkpoint == Some(stage) {
+                    pause_for_kill();
+                }
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    db.wait_for_pending_writes(2);
+    resume.send(()).unwrap();
+    blocker.join().unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+    db.flush().unwrap();
+    panic!("crash checkpoint {stage} was not reached");
 }
