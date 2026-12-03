@@ -1,6 +1,35 @@
 # MiniDB performance
 
+## Concurrent durable writes
+
+Run the same group-commit benchmark against the Milestone 6 engine and the current worktree.
+
+```sh
+tools/benchmark-group-commit.sh > minidb-group-commit.tsv
+```
+
+The benchmark uses 1, 4, and 16 client threads with a fixed total of 2,048 writes per trial. Each thread issues one request at a time, using distinct eight-byte keys and 512-byte values. Each trial starts with an empty database with automatic flush disabled, so timings measure the WAL and MemTable write path. Database setup, thread creation, value checks, and close are outside the timed interval. The script runs three timing trials per build and writer count, alternating build order. Set `MINIDB_TRIALS`, `MINIDB_GROUP_OPS`, `MINIDB_BASELINE`, or `TMPDIR` to override the trial count, write count, baseline, or filesystem. Compare the medians of the per-trial throughput and latency percentiles.
+
+A separate profiling pass counts successful sync calls on the active WAL. On macOS it observes `F_FULLFSYNC` calls with a profiler loaded into the benchmark process. On Linux it uses `strace` when available. This excludes the staged WAL header and directory syncs during setup. The measurements report the total writes divided by the WAL sync count. Profiling overhead can change which mutations overlap, so timing results come from uninstrumented trials.
+
+### Results against Milestone 6
+
+Measured against commit `65cdbb6` on an Apple M1 Pro with 8 logical CPUs, 16 GiB RAM, macOS 14.6.1, an internal APFS SSD, and Rust 1.100.1. Each timing cell is the median of three trials. Each mutations-per-sync cell comes from one separate profiling run.
+
+| Writers | Build | Writes/s | p50 (ms) | p99 (ms) | WAL syncs | Mutations/sync |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Baseline | 259.84 | 3.95 | 7.582 | 2,048 | 1.00 |
+| 1 | Group commit | 245.47 | 3.98 | 8.335 | 2,048 | 1.00 |
+| 4 | Baseline | 262.67 | 3.82 | 162.86 | 2,048 | 1.00 |
+| 4 | Group commit | 502.80 | 7.70 | 15.38 | 997 | 2.05 |
+| 16 | Baseline | 263.84 | 3.89 | 1,458.56 | 2,048 | 1.00 |
+| 16 | Group commit | 2,221.97 | 5.93 | 13.98 | 230 | 8.90 |
+
+Group commit met the throughput and latency targets in this workload. At 16 writers it delivered 8.42× the baseline throughput, exceeding the 2× target. At one writer, p99 was 9.93% higher, within the 10% target, and throughput was 5.5% lower. At higher concurrency the median write waited longer, while the tail fell sharply. The baseline's per-write sync and contended writer lock produced long waits at the tail. These results describe a saturated write-only workload on one filesystem. Automatic flushing, compaction, and open-loop arrival rates were outside the timed workload.
+
 ## Reproduce the comparison
+
+The results below compare Milestones 5 and 6. Both of those builds use one WAL sync per mutation. Run the commands from a Milestone 6 checkout to reproduce that comparison.
 
 ```sh
 tools/benchmark.sh > minidb-performance.tsv
@@ -136,7 +165,7 @@ The same machine ran three counterbalanced trials with 4,096 synthetic 161-byte 
 | 8 | 1,838 | 3,904.33 | 6,195.42 | 9,701.96 |
 | 32 | 6,113 | 4,627.46 | 7,065.17 | 9,352.08 |
 
-Grouping amortized sync overhead in this saturated synthetic workload. Immediate full groups omit queue formation and idle delay. The experiment omits MiniDB checksums, MemTable publication, and flush coordination. A production group-commit design would need bounded wait and queue size, sync-before-visibility for the whole group, ordered application, and recovery tests for interrupted or failed groups. MiniDB uses one sync per mutation.
+Grouping amortized sync overhead in this saturated synthetic workload. Immediate full groups omit queue formation and idle delay. The experiment omits MiniDB checksums, MemTable publication, and flush coordination. See the concurrent durable-write benchmark above for the full engine.
 
 ## Limits
 

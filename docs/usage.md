@@ -55,7 +55,7 @@ fn main() -> Result<()> {
 }
 ```
 
-MiniDB synchronizes the write-ahead log (WAL) before acknowledging each mutation. In this example, the explicit flush writes the user record and deletion to a sorted disk table. The final status write can be recovered directly from the WAL. `close` joins the background workers, reports worker errors, and releases the directory lock.
+MiniDB synchronizes the write-ahead log (WAL) before acknowledging each mutation. Concurrent mutations can share the same sync. In this example, the explicit flush writes the user record and deletion to a sorted disk table. The final status write can be recovered directly from the WAL. `close` joins the background workers, reports worker errors, and releases the directory lock.
 
 ## Encode keys and configure limits
 
@@ -86,11 +86,11 @@ fn main() -> Result<()> {
 
 Input limits apply to calls through the current handle. Recovery uses the storage format limits. For example, after reopening with a smaller key limit, reads and deletes using a longer existing key return `KeyTooLarge`. Adjust the limit on the next open to access that key.
 
-The default flush threshold is approximately 4 MiB of MemTable entries. A mutation that reaches the threshold waits for the flush worker. A threshold of zero flushes after every successful mutation. Use `flush()` when you want pending entries in an SSTable at a specific point, such as the end of an import.
+The default flush threshold is approximately 4 MiB of MemTable entries. A mutation that reaches the threshold waits for its flush. A threshold of zero flushes after every successful mutation. Use `flush()` when you want pending entries in an SSTable at a specific point, such as the end of an import.
 
 ## Share one handle across threads
 
-Share a single handle through `Arc<MiniDB>`. MiniDB serializes mutations and allows reads to overlap writes, flushes, and compaction. Once a write completes, a later read of the key can see that write or a newer update. Each call takes its own view of the database.
+Share a single handle through `Arc<MiniDB>`. MiniDB commits mutations in queue order and groups concurrent writes when possible. Reads can overlap writes, flushes, and compaction. Once a write completes, a later read of the key can see that write or a newer update. Each call takes its own view of the database.
 
 ```rust
 use std::{sync::Arc, thread};
@@ -136,4 +136,4 @@ From the MiniDB checkout, run the locked test suite with the following command.
 cargo test --locked
 ```
 
-The benchmark guide has commands for comparing the current build against the Milestone 5 baseline, along with measured throughput, latency, and storage costs. [Performance methodology and results](performance.md)
+The benchmark guide has commands and results for point lookups, storage costs, and concurrent durable writes. [Performance methodology and results](performance.md)
